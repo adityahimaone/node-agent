@@ -43,18 +43,64 @@ type HeartbeatResponse struct {
 	WantModels []string `json:"want_models,omitempty"`
 }
 
+// SpawnSpec describes a generic harness-agnostic process execution.
+// Control planes (like Switchyard) build argv/env/cwd/stdin so node-agent
+// acts purely as a transport & process runtime without hardcoded CLI logic.
+type SpawnSpec struct {
+	Argv     []string          `json:"argv"`
+	Env      map[string]string `json:"env,omitempty"`
+	Cwd      string            `json:"cwd,omitempty"`
+	Stdin    string            `json:"stdin,omitempty"`
+	TimeoutS int               `json:"timeout_s,omitempty"`
+}
+
+// StagedFile is a single file transferred over Control RPC to a workspace.
+type StagedFile struct {
+	RelPath    string `json:"rel_path"`
+	DataBase64 string `json:"data_base64"`
+	Mode       uint32 `json:"mode,omitempty"`
+}
+
+// ControlRPCRequest runs a fast, non-blocking control operation on the worker
+// (git, files, codegraph, binary probe, or file staging) concurrently with
+// any active AI job.
+type ControlRPCRequest struct {
+	RPCID     string            `json:"rpc_id"`
+	Op        string            `json:"op"` // "exec" | "stage_files" | "probe_bins"
+	Workspace string            `json:"workspace,omitempty"`
+	Argv      []string          `json:"argv,omitempty"`
+	Command   string            `json:"command,omitempty"`
+	Env       map[string]string `json:"env,omitempty"`
+	Files     []StagedFile      `json:"files,omitempty"`
+	Bins      []string          `json:"bins,omitempty"`
+	TimeoutMs int               `json:"timeout_ms,omitempty"`
+}
+
+// ControlRPCResponse returns the synchronous result of a ControlRPCRequest.
+type ControlRPCResponse struct {
+	RPCID      string            `json:"rpc_id"`
+	OK         bool              `json:"ok"`
+	Output     string            `json:"output,omitempty"`
+	Error      string            `json:"error,omitempty"`
+	ExitCode   int               `json:"exit_code,omitempty"`
+	Installed  map[string]bool   `json:"installed,omitempty"`
+	Versions   map[string]string `json:"versions,omitempty"`
+	DurationMs int64             `json:"duration_ms"`
+}
+
 // Dispatch — server -> agent
 type DispatchRequest struct {
-	TaskID        string `json:"task_id"`
-	Board         string `json:"board"`
-	Message       string `json:"message"`
-	Workspace     string `json:"workspace"` // absolute path on agent
-	Model         string `json:"model"`
-	Effort        string `json:"effort,omitempty"`
-	Provider      string `json:"provider"`
-	Executor      string `json:"executor,omitempty"`       // auto|hermes|codex|commandcode|omp|shell
-	Command       string `json:"command,omitempty"`        // only used by shell executor
-	ExecutionMode string `json:"execution_mode,omitempty"` // direct|agentic
+	TaskID        string     `json:"task_id"`
+	Board         string     `json:"board"`
+	Message       string     `json:"message"`
+	Workspace     string     `json:"workspace"` // absolute path on agent
+	Model         string     `json:"model"`
+	Effort        string     `json:"effort,omitempty"`
+	Provider      string     `json:"provider"`
+	Executor      string     `json:"executor,omitempty"`       // auto|exec|hermes|codex|commandcode|omp|shell
+	Command       string     `json:"command,omitempty"`        // only used by shell executor
+	Spawn         *SpawnSpec `json:"spawn,omitempty"`          // generic process spawn spec
+	ExecutionMode string     `json:"execution_mode,omitempty"` // direct|agentic
 	NoRTK         bool   `json:"no_rtk,omitempty"`         // preserve machine-readable command output
 	MaxIterations int    `json:"max_iterations,omitempty"`
 	Acceptance    string `json:"acceptance,omitempty"`
@@ -80,6 +126,7 @@ type DispatchRequest struct {
 	OMPSessionID string `json:"omp_session_id,omitempty"`
 	// ClaudeSessionID resumes the same Claude Code CLI session for task comments.
 	ClaudeSessionID     string `json:"claude_session_id,omitempty"`
+	AgySessionID        string `json:"agy_session_id,omitempty"`
 	LastTurnSeq         *int64 `json:"last_turn_seq,omitempty"`
 	LastCommentID       *int64 `json:"last_comment_id,omitempty"`
 	RunID               string `json:"run_id,omitempty"`
@@ -122,6 +169,7 @@ type ResultRequest struct {
 	OMPSessionID string `json:"omp_session_id,omitempty"`
 	// ClaudeSessionID is the Claude Code CLI session this run belongs to.
 	ClaudeSessionID string `json:"claude_session_id,omitempty"`
+	AgySessionID    string `json:"agy_session_id,omitempty"`
 	LastTurnSeq     *int64 `json:"last_turn_seq,omitempty"`
 	// Artifacts are files the run produced, already stored on this node. Only
 	// the metadata rides along here; the control plane pulls the bytes over the

@@ -72,13 +72,17 @@ var busy int32
 var dshSessionLocks sync.Map // session ID -> *sync.Mutex
 
 func runExclusiveJob(job transport.DispatchRequest, onProgress func(string, string)) (string, bool, string) {
+	return runExclusiveJobWithSink(job, onProgress, nil)
+}
+
+func runExclusiveJobWithSink(job transport.DispatchRequest, onProgress func(string, string), chunkSink func(string)) (string, bool, string) {
 	if strings.EqualFold(strings.TrimSpace(job.Executor), "dsh") && strings.TrimSpace(job.DSHSessionID) != "" {
 		value, _ := dshSessionLocks.LoadOrStore(job.DSHSessionID, &sync.Mutex{})
 		lock := value.(*sync.Mutex)
 		lock.Lock()
 		defer lock.Unlock()
 	}
-	return runJobWithProgress(job, onProgress)
+	return runJobWithProgressAndSink(job, onProgress, chunkSink)
 }
 
 func main() {
@@ -128,11 +132,25 @@ func main() {
 		transportMode = "auto"
 	}
 	grpcTarget := os.Getenv("NODE_AGENT_GRPC_TARGET")
-	if transportMode == "grpc" || (transportMode == "auto" && grpcTarget != "") {
+	if transportMode == "grpc" {
+		backoff := 1 * time.Second
+		for {
+			execs, vers := detectExecutors()
+			ws := loadWorkspaces()
+			if err := runGRPC(server, grpcTarget, nodeID, ws, execs, vers); err != nil {
+				log.Printf("grpc transport disconnected (%v); reconnecting in %s", err, backoff)
+				time.Sleep(backoff)
+				if backoff < 15*time.Second {
+					backoff *= 2
+				}
+				continue
+			}
+			backoff = 1 * time.Second
+		}
+	}
+	if transportMode == "auto" && grpcTarget != "" {
 		if err := runGRPC(server, grpcTarget, nodeID, wsPaths, executors, versions); err == nil {
 			return
-		} else if transportMode == "grpc" {
-			log.Fatalf("grpc transport: %v", err)
 		} else {
 			log.Printf("grpc unavailable, falling back to HTTP: %v", err)
 		}
@@ -143,6 +161,7 @@ func main() {
 	log.Printf("registered %s transport=http workspaces=%v", nodeID, wsPaths)
 
 	go heartbeatLoop(server, nodeID, registerNow)
+	go pollRPCLoop(context.Background(), server, nodeID)
 
 	for {
 		req, _ := http.NewRequest("GET", server+"/api/nodes/"+nodeID+"/poll", nil)
@@ -320,17 +339,42 @@ func runGRPC(server, target, nodeID string, wsPaths, executors []string, version
 	if err := send(&transport.WorkerFrame{Register: &transport.RegisterFrame{NodeID: nodeID, Hostname: hostname(), Version: "0.3.0", Workspaces: wsPaths, Executors: executors, Versions: versions, Transports: []string{"grpc", "http"}}}); err != nil {
 		return fmt.Errorf("grpc register: %w", err)
 	}
+	wantCh := make(chan []string, 4)
 	go func() {
+		dshCache := heartbeat.NewDSHProbeCache(60 * time.Second)
+		prober := newModelProber()
 		ticker := time.NewTicker(15 * time.Second)
 		defer ticker.Stop()
-		for range ticker.C {
-			if err := send(&transport.WorkerFrame{Heartbeat: &transport.HeartbeatFrame{NodeID: nodeID, Status: func() string {
-				if atomic.LoadInt32(&busy) == 1 {
-					return "busy"
+		sendBeat := func(want []string) error {
+			status := "idle"
+			if atomic.LoadInt32(&busy) == 1 {
+				status = "busy"
+			}
+			var dsh *heartbeat.DSHHealth
+			if dshBin, _ := exec.LookPath("dsh"); dshBin != "" {
+				h := dshCache.Get(dshBin)
+				dsh = &h
+			}
+			sums, payloads := prober.beat(want)
+			return send(&transport.WorkerFrame{Heartbeat: &transport.HeartbeatFrame{
+				NodeID:         nodeID,
+				Status:         status,
+				DSHHealth:      dsh,
+				ModelSummaries: sums,
+				ModelPayloads:  payloads,
+			}})
+		}
+		for {
+			select {
+			case <-ticker.C:
+				if err := sendBeat(nil); err != nil {
+					return
 				}
-				return "idle"
-			}()}}); err != nil {
-				return
+			case want := <-wantCh:
+				time.Sleep(150 * time.Millisecond)
+				if err := sendBeat(want); err != nil {
+					return
+				}
 			}
 		}
 	}()
@@ -344,30 +388,58 @@ func runGRPC(server, target, nodeID string, wsPaths, executors []string, version
 		if err != nil {
 			return fmt.Errorf("grpc receive: %w", err)
 		}
+		if frame.HeartbeatAck != nil {
+			if frame.HeartbeatAck.Refresh {
+				execs, vers := detectExecutors()
+				ws := loadWorkspaces()
+				_ = send(&transport.WorkerFrame{Register: &transport.RegisterFrame{NodeID: nodeID, Hostname: hostname(), Version: "0.3.0", Workspaces: ws, Executors: execs, Versions: vers, Transports: []string{"grpc", "http"}}})
+			}
+			if len(frame.HeartbeatAck.WantModels) > 0 {
+				select {
+				case wantCh <- frame.HeartbeatAck.WantModels:
+				default:
+				}
+			}
+		}
+		if frame.ControlRPC != nil {
+			go func(rpcReq transport.ControlRPCRequest) {
+				reply := executeControlRPC(rpcReq)
+				if err := send(&transport.WorkerFrame{ControlRPCReply: &reply}); err != nil {
+					log.Printf("grpc control rpc reply: %v", err)
+				}
+			}(*frame.ControlRPC)
+		}
 		if frame.DispatchJob == nil {
 			continue
 		}
 		job := frame.DispatchJob
 		atomic.StoreInt32(&busy, 1)
-		_ = stream.Send(&transport.WorkerFrame{Heartbeat: &transport.HeartbeatFrame{NodeID: nodeID, Status: "busy"}})
-		if err := stream.Send(&transport.WorkerFrame{JobAck: &transport.JobAck{DeliveryID: job.DeliveryID, Accepted: true}}); err != nil {
+		_ = send(&transport.WorkerFrame{Heartbeat: &transport.HeartbeatFrame{NodeID: nodeID, Status: "busy"}})
+		if err := send(&transport.WorkerFrame{JobAck: &transport.JobAck{DeliveryID: job.DeliveryID, Accepted: true}}); err != nil {
 			return err
 		}
 		start := time.Now()
-		output, ok, errStr := runExclusiveJob(transport.DispatchRequest{TaskID: job.TaskID, Board: job.Board, Message: job.Message, Workspace: job.Workspace, Model: job.Model, Effort: job.Effort, Provider: job.Provider, Executor: job.Executor, Command: job.Command, ExecutionMode: job.ExecutionMode, NoRTK: job.NoRTK, MaxIterations: job.MaxIterations, Acceptance: job.Acceptance, PrequestNote: job.PrequestNote, DSHSessionID: job.DSHSessionID, DSHWorkspaceID: job.DSHWorkspaceID, DSHPermissionMode: job.DSHPermissionMode, CommandCodeMode: job.CommandCodeMode, HarnessKind: job.HarnessKind, CommandCodeSessionID: job.CommandCodeSessionID, OMPSessionID: job.OMPSessionID, ClaudeSessionID: job.ClaudeSessionID, LastTurnSeq: job.LastTurnSeq, LastCommentID: job.LastCommentID, RunID: job.RunID, SessionContinuation: job.SessionContinuation, ConversationID: job.ConversationID, AppendOnly: job.AppendOnly, ContextWindow: job.ContextWindow, TimeoutS: job.TimeoutS}, func(phase, message string) {
+		output, ok, errStr := runExclusiveJobWithSink(transport.DispatchRequest{TaskID: job.TaskID, Board: job.Board, Message: job.Message, Workspace: job.Workspace, Model: job.Model, Effort: job.Effort, Provider: job.Provider, Executor: job.Executor, Command: job.Command, Spawn: job.Spawn, ExecutionMode: job.ExecutionMode, NoRTK: job.NoRTK, MaxIterations: job.MaxIterations, Acceptance: job.Acceptance, PrequestNote: job.PrequestNote, DSHSessionID: job.DSHSessionID, DSHWorkspaceID: job.DSHWorkspaceID, DSHPermissionMode: job.DSHPermissionMode, CommandCodeMode: job.CommandCodeMode, HarnessKind: job.HarnessKind, CommandCodeSessionID: job.CommandCodeSessionID, OMPSessionID: job.OMPSessionID, ClaudeSessionID: job.ClaudeSessionID, AgySessionID: job.AgySessionID, LastTurnSeq: job.LastTurnSeq, LastCommentID: job.LastCommentID, RunID: job.RunID, SessionContinuation: job.SessionContinuation, ConversationID: job.ConversationID, AppendOnly: job.AppendOnly, ContextWindow: job.ContextWindow, TimeoutS: job.TimeoutS}, func(phase, message string) {
 			if err := send(&transport.WorkerFrame{JobProgress: &transport.JobProgress{DeliveryID: job.DeliveryID, TaskID: job.TaskID, Phase: phase, Message: message}}); err != nil {
 				log.Printf("progress send: %v", err)
+			}
+		}, func(chunk string) {
+			if chunk == "" {
+				return
+			}
+			if err := send(&transport.WorkerFrame{JobProgress: &transport.JobProgress{DeliveryID: job.DeliveryID, TaskID: job.TaskID, Chunk: chunk}}); err != nil {
+				log.Printf("progress chunk send: %v", err)
 			}
 		})
 		dur := time.Since(start).Milliseconds()
 		atomic.StoreInt32(&busy, 0)
 		// Executor and the harness session fields must survive into the result or a
 		// continuation cannot prove which session it belongs to.
-		res := dshResult(transport.DispatchRequest{TaskID: job.TaskID, Executor: job.Executor, DSHSessionID: job.DSHSessionID, DSHWorkspaceID: job.DSHWorkspaceID, CommandCodeSessionID: job.CommandCodeSessionID, OMPSessionID: job.OMPSessionID, ClaudeSessionID: job.ClaudeSessionID, LastTurnSeq: job.LastTurnSeq}, output, ok, errStr, dur)
-		if err := stream.Send(&transport.WorkerFrame{JobResult: &transport.JobResult{DeliveryID: job.DeliveryID, TaskID: res.TaskID, Success: res.Success, Output: res.Output, Error: res.Error, DurationMs: res.DurationMs, DSHSessionID: res.DSHSessionID, DSHWorkspaceID: res.DSHWorkspaceID, CommandCodeSessionID: res.CommandCodeSessionID, OMPSessionID: res.OMPSessionID, ClaudeSessionID: res.ClaudeSessionID, LastTurnSeq: res.LastTurnSeq}}); err != nil {
+		res := dshResult(transport.DispatchRequest{TaskID: job.TaskID, Executor: job.Executor, DSHSessionID: job.DSHSessionID, DSHWorkspaceID: job.DSHWorkspaceID, CommandCodeSessionID: job.CommandCodeSessionID, OMPSessionID: job.OMPSessionID, ClaudeSessionID: job.ClaudeSessionID, AgySessionID: job.AgySessionID, LastTurnSeq: job.LastTurnSeq}, output, ok, errStr, dur)
+		if err := send(&transport.WorkerFrame{JobResult: &transport.JobResult{DeliveryID: job.DeliveryID, TaskID: res.TaskID, Success: res.Success, Output: res.Output, Error: res.Error, DurationMs: res.DurationMs, DSHSessionID: res.DSHSessionID, DSHWorkspaceID: res.DSHWorkspaceID, CommandCodeSessionID: res.CommandCodeSessionID, OMPSessionID: res.OMPSessionID, ClaudeSessionID: res.ClaudeSessionID, AgySessionID: res.AgySessionID, LastTurnSeq: res.LastTurnSeq}}); err != nil {
 			return err
 		}
-		_ = stream.Send(&transport.WorkerFrame{Heartbeat: &transport.HeartbeatFrame{NodeID: nodeID, Status: "idle"}})
+		_ = send(&transport.WorkerFrame{Heartbeat: &transport.HeartbeatFrame{NodeID: nodeID, Status: "idle"}})
 	}
 }
 func hostname() string {
@@ -647,6 +719,10 @@ func runJob(job transport.DispatchRequest) (output string, ok bool, errStr strin
 }
 
 func runJobWithProgress(job transport.DispatchRequest, onProgress func(string, string)) (output string, ok bool, errStr string) {
+	return runJobWithProgressAndSink(job, onProgress, nil)
+}
+
+func runJobWithProgressAndSink(job transport.DispatchRequest, onProgress func(string, string), chunkSink func(string)) (output string, ok bool, errStr string) {
 	maxDSHConflictRetries := 30
 	if raw := strings.TrimSpace(os.Getenv("NODE_AGENT_DSH_CONFLICT_RETRIES")); raw != "" {
 		if parsed, err := strconv.Atoi(raw); err == nil && parsed >= 0 {
@@ -660,7 +736,7 @@ func runJobWithProgress(job transport.DispatchRequest, onProgress func(string, s
 		}
 	}
 	for attempt := 0; ; attempt++ {
-		output, ok, errStr = runJobWithProgressAttempt(job, onProgress)
+		output, ok, errStr = runJobWithProgressAttemptWithSink(job, onProgress, chunkSink)
 		if !strings.HasPrefix(errStr, "dsh_session_conflict_retry:") {
 			return output, ok, errStr
 		}
@@ -674,6 +750,10 @@ func runJobWithProgress(job transport.DispatchRequest, onProgress func(string, s
 }
 
 func runJobWithProgressAttempt(job transport.DispatchRequest, onProgress func(string, string)) (output string, ok bool, errStr string) {
+	return runJobWithProgressAttemptWithSink(job, onProgress, nil)
+}
+
+func runJobWithProgressAttemptWithSink(job transport.DispatchRequest, onProgress func(string, string), chunkSink func(string)) (output string, ok bool, errStr string) {
 	emit := func(phase, message string) {
 		if onProgress != nil {
 			onProgress(phase, message)
@@ -751,6 +831,9 @@ func runJobWithProgressAttempt(job transport.DispatchRequest, onProgress func(st
 	defer cancel()
 	if executor == "shell" && strings.EqualFold(strings.TrimSpace(job.ExecutionMode), "agentic") {
 		return runAgenticShellJob(job, ws, ctx, emit)
+	}
+	if job.Spawn != nil || executor == "exec" {
+		return runSpawnSpecJob(ctx, job, ws, jobDeadline, emit, chunkSink)
 	}
 
 	// Windows has no bash — WSL's bash lacks most coreutils and breaks
@@ -927,7 +1010,7 @@ func runJobWithProgressAttempt(job transport.DispatchRequest, onProgress func(st
 	emit("executor_resolved", "Resolved executor: "+executor)
 	cmd.Dir = ws
 	emit("process_spawned", "Starting agent process")
-	out, err := streamCommand(cmd, job.TaskID)
+	out, err := streamCommandWithSink(cmd, job.TaskID, chunkSink)
 	emit("process_exited", "Agent process finished")
 	// The preflight covers the common stale-node case, but node
 	// can still resolve differently for the launcher than for the
@@ -1746,6 +1829,7 @@ func detectExecutors() ([]string, map[string]string) {
 		{name: "codex", bins: []string{"codex"}},
 		{name: "dsh", bins: []string{"dsh"}, node: true},
 		{name: "commandcode", bins: commandCodeBinNames(), strict: true, node: true},
+		{name: "agy", bins: []string{"agy"}},
 		{name: "omp", bins: []string{"omp"}},
 		{name: "claude", bins: []string{"claude"}},
 	}
@@ -1779,7 +1863,7 @@ func detectExecutors() ([]string, map[string]string) {
 		versions["deepseek"] = v
 	}
 	versions["node-agent"] = "0.3.0"
-	out = append(out, "shell")
+	out = append(out, "shell", "exec")
 	return out, versions
 }
 
@@ -2387,7 +2471,81 @@ func binCandidates(goos string, getenv func(string) string, name string) []strin
 	return paths
 }
 
+func runSpawnSpecJob(ctx context.Context, job transport.DispatchRequest, ws string, deadline time.Duration, emit func(string, string), chunkSink func(string)) (string, bool, string) {
+	if job.Spawn == nil || len(job.Spawn.Argv) == 0 {
+		return "", false, "exec requires spawn.argv"
+	}
+	binName := strings.TrimSpace(job.Spawn.Argv[0])
+	if binName == "" {
+		return "", false, "exec requires non-empty spawn.argv[0]"
+	}
+	bin := binName
+	if !filepath.IsAbs(bin) {
+		switch strings.ToLower(binName) {
+		case "commandcode", "cmd", "cmdc", "command-code":
+			if resolved := commandCodeBin(); resolved != "" {
+				bin = resolved
+			} else {
+				return "", false, "executor_unavailable: " + binName
+			}
+		default:
+			if resolved := findBin(binName); resolved != "" {
+				bin = resolved
+			} else {
+				return "", false, "executor_unavailable: " + binName
+			}
+		}
+	}
+
+	sctx := ctx
+	var scancel context.CancelFunc
+	if job.Spawn.TimeoutS > 0 {
+		d := time.Duration(job.Spawn.TimeoutS) * time.Second
+		if d < minJobTimeout {
+			d = minJobTimeout
+		}
+		if d > maxJobTimeout {
+			d = maxJobTimeout
+		}
+		sctx, scancel = context.WithTimeout(context.Background(), d)
+		defer scancel()
+		deadline = d
+	}
+
+	cmd := commandFor(sctx, bin, job.Spawn.Argv[1:]...)
+	cwd := strings.TrimSpace(job.Spawn.Cwd)
+	if cwd == "" {
+		cwd = ws
+	}
+	cmd.Dir = cwd
+	baseEnv := nodeLauncherEnv()
+	if strings.EqualFold(binName, "dsh") {
+		baseEnv = dshCommandEnv()
+	}
+	cmd.Env = mergeProcessEnv(baseEnv, job.Spawn.Env)
+	if job.Spawn.Stdin != "" {
+		cmd.Stdin = strings.NewReader(job.Spawn.Stdin)
+	}
+
+	emit("executor_resolved", "Resolved generic spawn: "+binName)
+	emit("process_spawned", "Starting agent process")
+	out, err := streamCommandWithSink(cmd, job.TaskID, chunkSink)
+	emit("process_exited", "Agent process finished")
+
+	if sctx.Err() == context.DeadlineExceeded {
+		return string(out), false, fmt.Sprintf("node_agent_job_timeout: job timed out after %s", deadline)
+	}
+	if err != nil {
+		return string(out), false, err.Error()
+	}
+	return string(out), true, ""
+}
+
 func streamCommand(cmd *exec.Cmd, taskID string) ([]byte, error) {
+	return streamCommandWithSink(cmd, taskID, nil)
+}
+
+func streamCommandWithSink(cmd *exec.Cmd, taskID string, chunkSink func(string)) ([]byte, error) {
 	stdout, _ := cmd.StdoutPipe()
 	stderr, _ := cmd.StderrPipe()
 	if err := cmd.Start(); err != nil {
@@ -2437,7 +2595,11 @@ func streamCommand(cmd *exec.Cmd, taskID string) ([]byte, error) {
 		if len(pending) == 0 {
 			return
 		}
-		_ = postJSON(nodeAgentBase()+"/api/nodes/progress", transport.ProgressRequest{TaskID: taskID, Chunk: string(pending)})
+		if chunkSink != nil {
+			chunkSink(string(pending))
+		} else {
+			_ = postJSON(nodeAgentBase()+"/api/nodes/progress", transport.ProgressRequest{TaskID: taskID, Chunk: string(pending)})
+		}
 		pending = nil
 	}
 	// flushAsync posts the pending chunk in the background and starts a fresh
@@ -2459,7 +2621,11 @@ func streamCommand(cmd *exec.Cmd, taskID string) ([]byte, error) {
 		inFlight.Add(1)
 		go func() {
 			defer inFlight.Done()
-			_ = postJSON(nodeAgentBase()+"/api/nodes/progress", transport.ProgressRequest{TaskID: taskID, Chunk: string(chunk)})
+			if chunkSink != nil {
+				chunkSink(string(chunk))
+			} else {
+				_ = postJSON(nodeAgentBase()+"/api/nodes/progress", transport.ProgressRequest{TaskID: taskID, Chunk: string(chunk)})
+			}
 		}()
 	}
 	// Exit as soon as both streams are closed. The previous condition also

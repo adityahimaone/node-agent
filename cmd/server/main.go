@@ -20,6 +20,7 @@ import (
 	"google.golang.org/grpc"
 	"node-agent/internal/conversation"
 	"node-agent/internal/heartbeat"
+	"node-agent/internal/journal"
 	"node-agent/internal/transport"
 )
 
@@ -35,7 +36,42 @@ var (
 	// poller's offset stay absolute across a truncation.
 	progressBase = map[string]int{}
 	rmu          sync.Mutex
+	jStore       *journal.Store
 )
+
+func appendProgressChunk(taskID, chunk string) int {
+	if taskID == "" || chunk == "" {
+		return 0
+	}
+	rmu.Lock()
+	progress[taskID] += chunk
+	if len(progress[taskID]) > 512*1024 {
+		dropped := len(progress[taskID]) - 512*1024
+		progressBase[taskID] += dropped
+		progress[taskID] = progress[taskID][dropped:]
+	}
+	full := progress[taskID]
+	base := progressBase[taskID]
+	rmu.Unlock()
+	if jStore != nil {
+		_ = jStore.SaveProgress(taskID, base, full)
+	}
+	nextOff := base + len(full)
+	publishTaskProgress(taskID, chunk, nextOff)
+	return nextOff
+}
+
+func storeJobResult(res transport.ResultRequest) {
+	now := time.Now()
+	rmu.Lock()
+	results[res.TaskID] = storedResult{res: res, at: now}
+	rmu.Unlock()
+	if jStore != nil {
+		_ = jStore.SaveResult(res, now)
+		_ = jStore.DequeueJob(res.TaskID)
+	}
+	publishTaskResult(res.TaskID, res)
+}
 
 // storedResult wraps a ResultRequest with the time it was stored, so stale
 // entries can be evicted instead of growing the map forever.
@@ -132,6 +168,9 @@ func cleanupResults() {
 			}
 		}
 		rmu.Unlock()
+		if jStore != nil {
+			_ = jStore.PruneResults(cutoff)
+		}
 	}
 }
 
@@ -216,8 +255,49 @@ func main() {
 		log.Fatalf("conversation store: %v", err)
 	}
 
+	dbPath := journal.DefaultPath()
+	if dbPath == "" {
+		dbPath = ":memory:"
+	}
+	if js, jerr := journal.Open(dbPath); jerr != nil {
+		log.Printf("journal open %s failed (%v); falling back to :memory:", dbPath, jerr)
+		jStore, _ = journal.Open(":memory:")
+	} else {
+		jStore = js
+		log.Printf("journal opened %s", dbPath)
+	}
+	if jStore != nil {
+		if savedProg, savedBase, err := jStore.LoadAllProgress(); err == nil {
+			rmu.Lock()
+			for k, v := range savedProg {
+				progress[k] = v
+				progressBase[k] = savedBase[k]
+			}
+			rmu.Unlock()
+		}
+		if savedRes, err := jStore.LoadAllResults(); err == nil {
+			rmu.Lock()
+			for k, v := range savedRes {
+				results[k] = storedResult{res: v.Result, at: v.At}
+			}
+			rmu.Unlock()
+		}
+		if savedJobs, err := jStore.LoadQueuedJobs(); err == nil {
+			for nodeID, list := range savedJobs {
+				ch := getQueue(nodeID)
+				for _, job := range list {
+					select {
+					case ch <- job:
+					default:
+					}
+				}
+			}
+		}
+	}
+
 	r := chi.NewRouter()
 	r.Use(requireToken())
+	registerRPCRoutes(r)
 
 	r.Get("/health", func(w http.ResponseWriter, r *http.Request) {
 		transport.WriteJSON(w, 200, map[string]any{"ok": true, "nodes": reg.List()})
@@ -370,6 +450,9 @@ func main() {
 		defer cancel()
 		select {
 		case job := <-ch:
+			if jStore != nil {
+				_ = jStore.DequeueJob(job.TaskID)
+			}
 			transport.WriteJSON(w, 200, job)
 		case <-ctx.Done():
 			// 204 no job — client retries immediately
@@ -385,9 +468,7 @@ func main() {
 			http.Error(w, err.Error(), 400)
 			return
 		}
-		rmu.Lock()
-		results[req.TaskID] = storedResult{res: req, at: time.Now()}
-		rmu.Unlock()
+		storeJobResult(req)
 		log.Printf("result %s from %s success=%v %dms", req.TaskID, id, req.Success, req.DurationMs)
 		transport.WriteJSON(w, 200, map[string]string{"status": "ok"})
 	})
@@ -402,15 +483,7 @@ func main() {
 			http.Error(w, "invalid progress", 400)
 			return
 		}
-		rmu.Lock()
-		progress[req.TaskID] += req.Chunk
-		// cap at 512KB to avoid unbounded growth
-		if len(progress[req.TaskID]) > 512*1024 {
-			dropped := len(progress[req.TaskID]) - 512*1024
-			progressBase[req.TaskID] += dropped
-			progress[req.TaskID] = progress[req.TaskID][dropped:]
-		}
-		rmu.Unlock()
+		appendProgressChunk(req.TaskID, req.Chunk)
 		transport.WriteJSON(w, 200, map[string]string{"status": "ok"})
 	})
 	r.Get("/api/progress/{task_id}", func(w http.ResponseWriter, r *http.Request) {
@@ -458,7 +531,11 @@ func main() {
 		rmu.Lock()
 		delete(results, req.TaskID)
 		delete(progress, req.TaskID)
+		delete(progressBase, req.TaskID)
 		rmu.Unlock()
+		if jStore != nil {
+			_ = jStore.DeleteTaskState(req.TaskID)
+		}
 
 		// Inject PrequestNote: match req.Workspace against workspaces.json
 		// paths (longest prefix) and copy that workspace's Note, so the
@@ -473,6 +550,9 @@ func main() {
 		ch := getQueue(nodeID)
 		select {
 		case ch <- req:
+			if jStore != nil {
+				_ = jStore.EnqueueJob(nodeID, req)
+			}
 			log.Printf("dispatch %s -> %s ws=%s transport=http", req.TaskID, nodeID, req.Workspace)
 			transport.WriteJSON(w, 200, map[string]any{"status": "queued", "node_id": nodeID, "transport": "http"})
 		default:

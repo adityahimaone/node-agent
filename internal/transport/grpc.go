@@ -21,8 +21,15 @@ type RegisterFrame struct {
 	Transports []string             `json:"transports,omitempty"`
 }
 type HeartbeatFrame struct {
-	NodeID string `json:"node_id"`
-	Status string `json:"status"`
+	NodeID         string                            `json:"node_id"`
+	Status         string                            `json:"status"`
+	DSHHealth      *heartbeat.DSHHealth              `json:"dsh_health,omitempty"`
+	ModelSummaries map[string]heartbeat.ModelSummary `json:"model_summaries,omitempty"`
+	ModelPayloads  map[string]heartbeat.ModelCatalog `json:"model_payloads,omitempty"`
+}
+type HeartbeatAck struct {
+	Refresh    bool     `json:"refresh,omitempty"`
+	WantModels []string `json:"want_models,omitempty"`
 }
 type JobAck struct {
 	DeliveryID string `json:"delivery_id"`
@@ -34,6 +41,7 @@ type JobProgress struct {
 	TaskID     string `json:"task_id"`
 	Phase      string `json:"phase"`
 	Message    string `json:"message"`
+	Chunk      string `json:"chunk,omitempty"`
 }
 type JobResult struct {
 	DeliveryID     string `json:"delivery_id"`
@@ -49,6 +57,7 @@ type JobResult struct {
 	CommandCodeSessionID string `json:"commandcode_session_id,omitempty"`
 	OMPSessionID         string `json:"omp_session_id,omitempty"`
 	ClaudeSessionID      string `json:"claude_session_id,omitempty"`
+	AgySessionID         string `json:"agy_session_id,omitempty"`
 	LastTurnSeq          *int64 `json:"last_turn_seq,omitempty"`
 	// Artifacts mirrors ResultRequest.Artifacts so the gRPC lane carries the
 	// same evidence as the HTTP lane — otherwise which transport a node
@@ -56,11 +65,12 @@ type JobResult struct {
 	Artifacts []Artifact `json:"artifacts,omitempty"`
 }
 type WorkerFrame struct {
-	Register    *RegisterFrame  `json:"register,omitempty"`
-	Heartbeat   *HeartbeatFrame `json:"heartbeat,omitempty"`
-	JobAck      *JobAck         `json:"job_ack,omitempty"`
-	JobProgress *JobProgress    `json:"job_progress,omitempty"`
-	JobResult   *JobResult      `json:"job_result,omitempty"`
+	Register        *RegisterFrame      `json:"register,omitempty"`
+	Heartbeat       *HeartbeatFrame     `json:"heartbeat,omitempty"`
+	JobAck          *JobAck             `json:"job_ack,omitempty"`
+	JobProgress     *JobProgress        `json:"job_progress,omitempty"`
+	JobResult       *JobResult          `json:"job_result,omitempty"`
+	ControlRPCReply *ControlRPCResponse `json:"control_rpc_reply,omitempty"`
 }
 type RegisterAck struct {
 	SessionID           string `json:"session_id"`
@@ -73,9 +83,10 @@ type DispatchJob struct {
 	Board                string `json:"board"`
 	Message              string `json:"message"`
 	Workspace            string `json:"workspace"`
-	Executor             string `json:"executor"`
-	Command              string `json:"command"`
-	ExecutionMode        string `json:"execution_mode,omitempty"`
+	Executor             string     `json:"executor"`
+	Command              string     `json:"command"`
+	Spawn                *SpawnSpec `json:"spawn,omitempty"`
+	ExecutionMode        string     `json:"execution_mode,omitempty"`
 	NoRTK                bool   `json:"no_rtk,omitempty"`
 	MaxIterations        int    `json:"max_iterations,omitempty"`
 	Acceptance           string `json:"acceptance,omitempty"`
@@ -89,6 +100,7 @@ type DispatchJob struct {
 	CommandCodeSessionID string `json:"commandcode_session_id,omitempty"`
 	OMPSessionID         string `json:"omp_session_id,omitempty"`
 	ClaudeSessionID      string `json:"claude_session_id,omitempty"`
+	AgySessionID         string `json:"agy_session_id,omitempty"`
 	LastTurnSeq          *int64 `json:"last_turn_seq,omitempty"`
 	LastCommentID        *int64 `json:"last_comment_id,omitempty"`
 	RunID                string `json:"run_id,omitempty"`
@@ -112,10 +124,12 @@ type ServerNotice struct {
 	Message string `json:"message"`
 }
 type ServerFrame struct {
-	RegisterAck *RegisterAck  `json:"register_ack,omitempty"`
-	DispatchJob *DispatchJob  `json:"dispatch_job,omitempty"`
-	ResultAck   *ResultAck    `json:"result_ack,omitempty"`
-	Notice      *ServerNotice `json:"notice,omitempty"`
+	RegisterAck  *RegisterAck       `json:"register_ack,omitempty"`
+	HeartbeatAck *HeartbeatAck      `json:"heartbeat_ack,omitempty"`
+	DispatchJob  *DispatchJob       `json:"dispatch_job,omitempty"`
+	ResultAck    *ResultAck         `json:"result_ack,omitempty"`
+	Notice       *ServerNotice      `json:"notice,omitempty"`
+	ControlRPC   *ControlRPCRequest `json:"control_rpc,omitempty"`
 }
 
 type NodeAgentServiceClient interface {

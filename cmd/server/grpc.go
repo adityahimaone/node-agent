@@ -121,25 +121,52 @@ func (grpcService) Connect(stream transport.NodeAgentService_ConnectServer) erro
 			return err
 		}
 		if f.Heartbeat != nil {
-			reg.Heartbeat(r.NodeID, f.Heartbeat.Status)
+			for _, cat := range f.Heartbeat.ModelPayloads {
+				reg.SetModelCatalog(r.NodeID, cat)
+			}
+			reg.HeartbeatWithState(r.NodeID, f.Heartbeat.Status, f.Heartbeat.DSHHealth, f.Heartbeat.ModelSummaries)
+			want := reg.ConsumeWantedModels(r.NodeID)
+			refresh := reg.ConsumeRefresh(r.NodeID)
+			if refresh || len(want) > 0 {
+				select {
+				case s.out <- &transport.ServerFrame{HeartbeatAck: &transport.HeartbeatAck{Refresh: refresh, WantModels: want}}:
+				default:
+				}
+			}
+		}
+		if f.ControlRPCReply != nil {
+			resolveRPCWaiter(*f.ControlRPCReply)
 		}
 		if f.JobAck != nil {
 			deliveries.AcceptAck(f.JobAck.DeliveryID)
 		}
 		if f.JobProgress != nil && f.JobProgress.TaskID != "" {
-			marker, _ := json.Marshal(map[string]string{"phase": f.JobProgress.Phase, "label": f.JobProgress.Message})
-			rmu.Lock()
-			progress[f.JobProgress.TaskID] += "HERMES_EVENT: " + string(marker) + "\n"
-			rmu.Unlock()
+			if f.JobProgress.Chunk != "" {
+				appendProgressChunk(f.JobProgress.TaskID, f.JobProgress.Chunk)
+			} else {
+				marker, _ := json.Marshal(map[string]string{"phase": f.JobProgress.Phase, "label": f.JobProgress.Message})
+				appendProgressChunk(f.JobProgress.TaskID, "HERMES_EVENT: "+string(marker)+"\n")
+			}
 		}
 		if f.JobResult != nil {
 			accepted := deliveries.AcceptResult(f.JobResult.DeliveryID, session.Result{TaskID: f.JobResult.TaskID, Success: f.JobResult.Success, Output: f.JobResult.Output, Error: f.JobResult.Error})
 			if accepted {
-				// Mirror into the HTTP results store so GET /api/results/{task_id}
-				// (kanban polling) works identically for both lanes.
-				rmu.Lock()
-				results[f.JobResult.TaskID] = storedResult{res: transport.ResultRequest{TaskID: f.JobResult.TaskID, Success: f.JobResult.Success, Output: f.JobResult.Output, Error: f.JobResult.Error, DurationMs: f.JobResult.DurationMs, DSHSessionID: f.JobResult.DSHSessionID, DSHWorkspaceID: f.JobResult.DSHWorkspaceID, CommandCodeSessionID: f.JobResult.CommandCodeSessionID, OMPSessionID: f.JobResult.OMPSessionID, ClaudeSessionID: f.JobResult.ClaudeSessionID, LastTurnSeq: f.JobResult.LastTurnSeq, Artifacts: f.JobResult.Artifacts}, at: time.Now()}
-				rmu.Unlock()
+				// Mirror into the HTTP results store + journal + SSE so all lanes behave identically.
+				storeJobResult(transport.ResultRequest{
+					TaskID:               f.JobResult.TaskID,
+					Success:              f.JobResult.Success,
+					Output:               f.JobResult.Output,
+					Error:                f.JobResult.Error,
+					DurationMs:           f.JobResult.DurationMs,
+					DSHSessionID:         f.JobResult.DSHSessionID,
+					DSHWorkspaceID:       f.JobResult.DSHWorkspaceID,
+					CommandCodeSessionID: f.JobResult.CommandCodeSessionID,
+					OMPSessionID:         f.JobResult.OMPSessionID,
+					ClaudeSessionID:      f.JobResult.ClaudeSessionID,
+					AgySessionID:         f.JobResult.AgySessionID,
+					LastTurnSeq:          f.JobResult.LastTurnSeq,
+					Artifacts:            f.JobResult.Artifacts,
+				})
 				log.Printf("grpc result %s success=%v %dms", f.JobResult.TaskID, f.JobResult.Success, f.JobResult.DurationMs)
 			}
 			select {
@@ -158,7 +185,7 @@ func dispatchGRPC(req transport.DispatchRequest, nodeID string) (string, bool) {
 		return "", false
 	}
 	d := deliveries.NewDelivery(req.TaskID, req.Board, req.Workspace)
-	job := &transport.ServerFrame{DispatchJob: &transport.DispatchJob{DeliveryID: d.ID, Attempt: 1, TaskID: req.TaskID, Board: req.Board, Message: req.Message, Workspace: req.Workspace, Executor: req.Executor, Command: req.Command, ExecutionMode: req.ExecutionMode, NoRTK: req.NoRTK, MaxIterations: req.MaxIterations, Acceptance: req.Acceptance, Model: req.Model, Provider: req.Provider, PrequestNote: req.PrequestNote, DSHSessionID: req.DSHSessionID, DSHWorkspaceID: req.DSHWorkspaceID, DSHPermissionMode: req.DSHPermissionMode, CommandCodeMode: req.CommandCodeMode, HarnessKind: req.HarnessKind, CommandCodeSessionID: req.CommandCodeSessionID, OMPSessionID: req.OMPSessionID, ClaudeSessionID: req.ClaudeSessionID, LastTurnSeq: req.LastTurnSeq, LastCommentID: req.LastCommentID, RunID: req.RunID, SessionContinuation: req.SessionContinuation, ConversationID: req.ConversationID, AppendOnly: req.AppendOnly, ContextWindow: req.ContextWindow, TimeoutS: req.TimeoutS, LeaseExpiresAtUnixMs: d.ExpiresAt.UnixMilli()}}
+	job := &transport.ServerFrame{DispatchJob: &transport.DispatchJob{DeliveryID: d.ID, Attempt: 1, TaskID: req.TaskID, Board: req.Board, Message: req.Message, Workspace: req.Workspace, Executor: req.Executor, Command: req.Command, Spawn: req.Spawn, ExecutionMode: req.ExecutionMode, NoRTK: req.NoRTK, MaxIterations: req.MaxIterations, Acceptance: req.Acceptance, Model: req.Model, Effort: req.Effort, Provider: req.Provider, PrequestNote: req.PrequestNote, DSHSessionID: req.DSHSessionID, DSHWorkspaceID: req.DSHWorkspaceID, DSHPermissionMode: req.DSHPermissionMode, CommandCodeMode: req.CommandCodeMode, HarnessKind: req.HarnessKind, CommandCodeSessionID: req.CommandCodeSessionID, OMPSessionID: req.OMPSessionID, ClaudeSessionID: req.ClaudeSessionID, AgySessionID: req.AgySessionID, LastTurnSeq: req.LastTurnSeq, LastCommentID: req.LastCommentID, RunID: req.RunID, SessionContinuation: req.SessionContinuation, ConversationID: req.ConversationID, AppendOnly: req.AppendOnly, ContextWindow: req.ContextWindow, TimeoutS: req.TimeoutS, LeaseExpiresAtUnixMs: d.ExpiresAt.UnixMilli()}}
 	select {
 	case s.out <- job:
 		log.Printf("grpc dispatch %s -> %s delivery=%s", req.TaskID, nodeID, d.ID)
